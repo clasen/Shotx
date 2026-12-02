@@ -1,11 +1,6 @@
 packages:
   - packages/shotx
 
-minimumReleaseAgeExclude:
-  - ws@8.20.1 || 8.21.0
-  - engine.io@6.6.7
-  - deepbase-json@3.9.0
-  - deepbase@3.9.0
 overrides:
   engine.io@>=6.6.0 <6.6.13: 6.6.13
   ws@>=8.0.0 <8.20.1: ^8.20.1
