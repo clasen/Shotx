@@ -284,13 +284,13 @@ Reliable delivery provides ordered at-least-once transport with deduplication wh
 
 Run `pnpm benchmark` to compare normal delivery with reliable delivery in memory and on disk. One process hosts the server and 20 WebSocket clients over loopback. In each round, each client sends 200 requests, waiting for each ACK before sending the next request. The server then publishes a burst of 200 messages to one room shared by all 20 clients. Each mode totals 4,000 requests and 4,000 room deliveries per round, with a 256-byte payload.
 
-The table shows the median of three rounds with Shotx 1.8.4, DeepBase 3.9.0 and Node.js 22.23.2 on an Apple M4 Max.
+The table shows the median of three rounds with Shotx 1.8.5, DeepBase 4.1.3 and Node.js 22.23.2 on an Apple M4 Max.
 
 | Mode | Requests with ACK/s | ACK latency p95 | Room deliveries/s |
 | --- | ---: | ---: | ---: |
-| Normal | 37,465 | 0.69 ms | 232,139 |
-| Reliable, memory | 30,474 | 0.97 ms | 191,926 |
-| Reliable, disk | 1,086 | 32.48 ms | 123,812 |
+| Normal | 39,269 | 0.64 ms | 232,743 |
+| Reliable, memory | 31,986 | 0.94 ms | 212,344 |
+| Reliable, disk | 1,178 | 28.88 ms | 142,484 |
 
 Shotx batches concurrent publications to the same room into one disk write before broadcasting them. The DeepBase JSON driver rewrites its growing store on each commit, so sending one message at a time and awaiting each write can yield much lower throughput. These results measure short local bursts. Sustained throughput and crash durability require separate tests.
 

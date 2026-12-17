@@ -1,6 +1,6 @@
 {
   "name": "shotx",
-  "version": "1.8.4",
+  "version": "1.8.5",
   "description": "🚅 Shotx - Powerful real-time communication library.",
   "type": "module",
   "main": "index.js",
@@ -42,7 +42,7 @@
   },
   "homepage": "https://github.com/clasen/Shotx#readme",
   "dependencies": {
-    "deepbase": "^3.9.0",
+    "deepbase": "^4.1.3",
     "lemonlog": "^1.2.2",
     "socket.io": "^4.8.3",
     "socket.io-client": "^4.8.3",
