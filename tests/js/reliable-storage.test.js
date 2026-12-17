@@ -223,6 +223,29 @@ describe('SxServer reliable storage', function () {
         }
     });
 
+    it('deduplicates retained ACKs after pruning by count and age', async function (t) {
+        const dir = await createTempDir();
+        const server = createSxServer(dir, { maxMessagesPerRoom: 2 });
+        t.after(async () => {
+            await disposeServer(server);
+            await rm(dir, { recursive: true, force: true });
+        });
+        let calls = 0;
+        server.onMessage('count', () => ++calls);
+        const socket = { reliableClientId: 'device', reliableClientKey: clientKey('device') };
+        const send = (seq) => server.handleReliableClientMessage(socket, {
+            meta: { type: 'count', id: String(seq), stream: 'device', seq }
+        });
+        for (const seq of [1, 2, 3]) await send(seq);
+        assert.strictEqual((await send(1)).meta.code, 'RELIABLE_RESYNC_REQUIRED');
+        assert.strictEqual((await send(2)).data, 2);
+        const state = server.memoryClientStates.get(socket.reliableClientKey);
+        state.responses[0].storedAt = 0;
+        assert.strictEqual((await send(2)).meta.code, 'RELIABLE_RESYNC_REQUIRED');
+        assert.strictEqual((await send(3)).data, 3);
+        assert.strictEqual(calls, 3);
+    });
+
     it('defaults to memory storage and rejects an unknown storage mode', function () {
         const defaultServer = createSxServer('/tmp', undefined);
         assert.strictEqual(defaultServer.reliable.storage, 'memory');

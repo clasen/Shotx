@@ -226,3 +226,92 @@ it('keeps the history identity with a persisted cursor and replaces its sequence
     await recreated._saveReliableCursor('room', 1);
     assert.deepEqual(await recreated._loadReliableCursor('room'), { seq: 1, epoch: 'second-history' });
 });
+
+it('drains a complete burst without replay while the first handler is busy', { timeout: timeoutMs }, async (t) => {
+    const test = await fixture(t);
+    const { sx, port } = await test.start();
+    sx.reliable.maxMessagesPerRoom = 2;
+    const client = test.client(port, false);
+    const received = [];
+    const requests = [];
+    const gate = Promise.withResolvers();
+    await client.connect();
+    client.socket.onAnyOutgoing((event, message) => requests.push(message.meta.type));
+    client.onMessage('feed', async (value) => {
+        received.push(value);
+        if (value === 1) await gate.promise;
+    });
+    await client.join('room');
+    await sx.to('room').send('feed', 1);
+    await waitFor(() => received.length === 1);
+    for (let n = 2; n <= 5; n++) await sx.to('room').send('feed', n);
+    const state = client.reliableRooms.get('room');
+    await waitFor(() => state.buffer.has(5));
+    await state.replayPromise;
+    gate.resolve();
+    await state.processing;
+    assert.deepEqual(received, [1, 2, 3, 4, 5]);
+    assert.deepEqual(requests, ['sx_join']);
+});
+
+it('renumbers unsent commands on the first connection of a recreated client', { timeout: timeoutMs }, async (t) => {
+    const test = await fixture(t);
+    const { sx, port } = await test.start();
+    sx.onMessage('echo', (data, socket, meta) => [data, meta.seq]);
+    const first = test.client(port);
+    await first.connect();
+    assert.deepEqual(await first.send('echo', 'a'), ['a', 1]);
+    first.disconnect();
+    const second = test.client(port);
+    const queued = second.send('echo', 'b');
+    const [, result] = await Promise.all([second.connect(), queued]);
+    assert.deepEqual(result, ['b', 2]);
+    assert.deepEqual(await second.send('echo', 'c'), ['c', 3]);
+});
+
+it('does not rejoin a room left while disconnected', { timeout: timeoutMs }, async (t) => {
+    const test = await fixture(t);
+    const { sx, port } = await test.start();
+    const client = test.client(port, false);
+    await client.connect();
+    await client.join('room');
+    client.disconnect();
+    const leaving = client.leave('room');
+    await Promise.all([client.connect(), leaving]);
+    assert.equal(client.joinedRooms.has('room'), false);
+    assert.equal(sx.io.sockets.sockets.get(client.socket.id).rooms.has('room'), false);
+});
+
+it('shares concurrent connection attempts and closes the only socket', { timeout: timeoutMs }, async (t) => {
+    const test = await fixture(t);
+    const { sx, port } = await test.start();
+    const client = test.client(port);
+    await Promise.all([client.connect(), client.connect()]);
+    assert.equal(sx.io.sockets.sockets.size, 1);
+    client.disconnect();
+    await waitFor(() => sx.io.sockets.sockets.size === 0);
+});
+
+it('cancels connect before the socket is created and permits a new connection', { timeout: timeoutMs }, async (t) => {
+    const test = await fixture(t);
+    const { sx, port } = await test.start();
+    const client = test.client(port);
+    const connecting = client.connect();
+    client.disconnect();
+    await assert.rejects(connecting, /cancel/i);
+    assert.equal(client.socket, null);
+    await client.connect();
+    assert.equal(sx.io.sockets.sockets.size, 1);
+});
+
+it('rejects a normal send if the transport closes before its ACK without a timeout', { timeout: timeoutMs }, async (t) => {
+    const test = await fixture(t);
+    const { sx, port } = await test.start();
+    const client = test.client(port, false);
+    sx.onMessage('drop', (data, socket) => socket.conn.close());
+    sx.onMessage('echo', (data) => data);
+    await client.connect();
+    await assert.rejects(client.send('drop', {}, { timeout: 0 }), /disconnect/i);
+    await client.connect();
+    assert.equal(await client.send('echo', 'next'), 'next');
+});

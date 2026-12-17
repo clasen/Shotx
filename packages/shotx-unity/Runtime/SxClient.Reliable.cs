@@ -445,8 +445,9 @@ namespace Shotx
         {
             if (_disposed || !state.LastSeq.HasValue) return;
             var next = state.LastSeq.Value + 1;
-            if (!state.Draining && state.Buffer.ContainsKey(next))
+            if (!state.Draining && state.Buffer.TryGetValue(next, out var message))
             {
+                if (!_handlers.ContainsKey((string)message["meta"]["type"])) return;
                 state.Draining = true;
                 _ = Task.Run(() => DrainRoom(state));
             }

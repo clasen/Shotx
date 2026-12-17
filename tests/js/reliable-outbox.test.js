@@ -34,6 +34,24 @@ it('drains an outbox in sequence order and retains each record until its ACK', {
     assert.equal(client.socket.listenerCount('disconnect'), 0);
 });
 
+it('stops before sending past a missing sequence in the outbox', async () => {
+    const client = new SxClient();
+    client.socket = new EventEmitter();
+    client.isConnected = true;
+    client.serverReliable = true;
+    const sent = [];
+    for (const seq of [3, 1]) {
+        client.reliableOutbox.set(seq, { seq, eventName: 'message', meta: { seq, id: String(seq) } });
+    }
+    client.socket.on('message', ({ meta }, ack) => {
+        sent.push(meta.seq);
+        ack({ meta: { ...meta, reliable: true, success: true } });
+    });
+    await assert.rejects(client._flushReliableOutbox(), { code: 'RELIABLE_RESYNC_REQUIRED' });
+    assert.deepEqual(sent, [1]);
+    assert.deepEqual([...client.reliableOutbox.keys()], [3]);
+});
+
 function fakeDatabase(stores) {
     return {
         transaction() {
@@ -98,4 +116,39 @@ it('persists a rebased outbox and drops records that may already have run', asyn
     assert.deepEqual([...client.reliableOutbox.keys()], [1, 2]);
     assert.equal(client.nextReliableOutboundSeq, 3);
     assert.equal(client.reliableOutboundEpoch, 'new-history');
+});
+
+it('loads only offline messages persisted for the same server and socket path', async () => {
+    const messages = [];
+    const db = {
+        transaction() {
+            const tx = {
+                objectStore: () => ({
+                    add(value) {
+                        const id = messages.length + 1;
+                        messages.push({ ...value, id });
+                        queueMicrotask(() => tx.oncomplete());
+                        return { result: id };
+                    },
+                    getAll() {
+                        const request = { result: messages };
+                        queueMicrotask(() => request.onsuccess());
+                        return request;
+                    }
+                })
+            };
+            return tx;
+        }
+    };
+    const create = (url, path) => Object.assign(new SxClient(url, { path }), { db, useIndexedDB: true });
+    const a = create('http://localhost:1', '/one');
+    await a._saveMessageToIndexedDB({ eventName: 'message', data: 'first' });
+    messages.push({ id: 2, eventName: 'message', data: 'unknown destination' });
+    const b = create('http://localhost:2', '/one');
+    const c = create('http://localhost:1', '/two');
+    await Promise.all([a, b, c].map((client) => client._loadPersistedMessages()));
+    assert.deepEqual(b.offlineQueue, []);
+    assert.deepEqual(c.offlineQueue, []);
+    assert.deepEqual(a.offlineQueue.map((entry) => entry.data), ['first']);
+    assert.equal(messages.length, 2);
 });

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -137,6 +138,40 @@ namespace Shotx.Tests
             Assert.That((string)data["reason"], Is.EqualTo("cursor_expired"));
             await WaitUntil(() => received.Count == 4);
             Assert.That(Values(received), Is.EqualTo(new[] { "m1", "m3", "m4", "m5" }));
+        }
+
+        [Test]
+        public async Task MissingHandler_WaitsForRegistrationWithoutSpinning()
+        {
+            var room = Room();
+            var receiver = Client();
+            await receiver.Connect("valid");
+            var sender = await Sender();
+            await Broadcast(sender, room, "buffered");
+            var warnings = new MissingHandlerWarnings();
+            Trace.Listeners.Add(warnings);
+            try
+            {
+                await receiver.Join(room);
+                await Task.Delay(100);
+                var (data, _) = await WithPatience(Received(receiver, "notice"));
+                Assert.That((string)data, Is.EqualTo("buffered"));
+                Assert.That(warnings.Count, Is.LessThanOrEqualTo(1));
+            }
+            finally
+            {
+                Trace.Listeners.Remove(warnings);
+            }
+        }
+
+        private sealed class MissingHandlerWarnings : TraceListener
+        {
+            public int Count;
+            public override void Write(string message) { }
+            public override void WriteLine(string message)
+            {
+                if (message.Contains("No handler for reliable route")) System.Threading.Interlocked.Increment(ref Count);
+            }
         }
 
         [Test]

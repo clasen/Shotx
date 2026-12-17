@@ -476,6 +476,68 @@ describe('SxServer reliable persistence batching', function () {
         }
     });
 
+    it('commits a same-room burst together and keeps replay between bursts', async function (t) {
+        const server = await createTestServer();
+        t.after(() => cleanup(server));
+        const { sxServer } = server;
+        const writes = trackWrites(sxServer);
+        const room = sxServer.to('burst');
+        const replayed = [];
+        const first = [room.send('evt', 1), room.send('evt', 2)];
+        const replay = sxServer.replayReliableMessages('burst', {
+            emit: (event, message) => replayed.push(message.data)
+        }, { hasCursor: false });
+        const second = [room.send('evt', 3), room.send('evt', 4)];
+        await replay;
+        const results = await Promise.all([...first, ...second]);
+        assert.deepStrictEqual(replayed, [1, 2]);
+        assert.deepStrictEqual(results.map(({ seq }) => seq), [1, 2, 3, 4]);
+        assert.strictEqual(writes.set.length, 2);
+        const stored = await sxServer.db.get(roomStore, 'burst');
+        assert.deepStrictEqual(stored.messages.map((message) => message.data), [1, 2, 3, 4]);
+    });
+
+    it('rejects every publish in a failed room write without emitting or consuming sequences', async function (t) {
+        const server = await createTestServer();
+        t.after(() => cleanup(server));
+        const { sxServer } = server;
+        const emitted = trackReliableEmissions(sxServer);
+        const set = sxServer.db.set.bind(sxServer.db);
+        const failure = new Error('write failed');
+        sxServer.db.set = async () => { throw failure; };
+        const room = sxServer.to('failed');
+        const results = await Promise.allSettled([room.send('evt', 1), room.send('evt', 2)]);
+        assert.deepStrictEqual(results.map((result) => result.reason), [failure, failure]);
+        assert.deepStrictEqual(emitted, []);
+        sxServer.db.set = set;
+        assert.strictEqual((await room.send('evt', 3)).seq, 1);
+    });
+
+    it('persists every message before emitting bursts larger than retention', async function (t) {
+        const server = await createTestServer();
+        t.after(() => cleanup(server));
+        const { sxServer } = server;
+        sxServer.reliable.maxMessagesPerRoom = 2;
+        const set = sxServer.db.set.bind(sxServer.db);
+        const committed = new Set();
+        sxServer.db.set = async (store, key, state) => {
+            await set(store, key, state);
+            for (const entry of state.messages) committed.add(entry.meta.id);
+        };
+        const emitted = [];
+        sxServer.io.to = () => ({
+            emit(event, { meta }) {
+                assert.ok(committed.has(meta.id));
+                emitted.push(meta.seq);
+            }
+        });
+        const room = sxServer.to('small');
+        await Promise.all([1, 2, 3, 4, 5].map((n) => room.send('evt', n)));
+        assert.deepStrictEqual(emitted, [1, 2, 3, 4, 5]);
+        const stored = await sxServer.db.get(roomStore, 'small');
+        assert.deepStrictEqual(stored.messages.map((entry) => entry.data), [4, 5]);
+    });
+
     it('writes one save per reliable stream and keeps message order', async function () {
         const testServer = await createTestServer();
         const { sxServer } = testServer;

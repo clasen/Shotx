@@ -14,6 +14,13 @@ function snapshotReliableValue(value) {
     return JSON.parse(JSON.stringify(value));
 }
 
+function pruneHistory(entries, now, { retentionMs, maxMessagesPerRoom }) {
+    const cutoff = now - retentionMs;
+    let drop = Math.max(0, entries.length - maxMessagesPerRoom);
+    while (drop < entries.length && entries[drop].storedAt < cutoff) drop++;
+    if (drop > 0) entries.splice(0, drop);
+}
+
 function validateReliableConfig(reliable) {
     if (reliable === undefined) {
         return {
@@ -91,6 +98,7 @@ export default class SxServer {
         this.authHandler = this.defaultAuthHandler;
         this.db = new DeepBase({ path, name: 'shotx', stringify: JSON.stringify });
         this.roomOperations = new Map();
+        this.roomBatches = new Map();
         this.clientOperations = new Map();
         this.memoryRoomStates = new Map();
         this.memoryClientStates = new Map();
@@ -314,42 +322,46 @@ export default class SxServer {
         return roomSender;
     }
 
-    _sendReliableRoomMessage(room, type, data) {
+    async _sendReliableRoomMessage(room, type, data) {
         if (typeof room !== 'string' || typeof type !== 'string') {
-            return Promise.reject(new Error('Reliable room and message type must be strings'));
+            throw new Error('Reliable room and message type must be strings');
         }
 
-        return this.runRoomOperation(room, async () => {
-            const state = await this.loadReliableState(room);
-            const now = Date.now();
-            this.pruneReliableState(state, now);
+        const disk = this.reliable.storage === 'disk';
+        const message = { meta: { type, id: uuidv7(), stream: room }, data };
+        const stored = disk ? snapshotReliableValue(message) : null;
+        let batch = this.roomBatches.get(room);
+        if (!batch || batch.entries.length >= this.reliable.maxMessagesPerRoom) {
+            batch = { entries: [] };
+            batch.operation = this.runRoomOperation(room, async () => {
+                if (this.roomBatches.get(room) === batch) this.roomBatches.delete(room);
+                const state = await this.loadReliableState(room);
+                const now = Date.now();
+                for (const entry of batch.entries) {
+                    entry.message.meta.seq = state.nextSeq;
+                    const saved = entry.stored ?? snapshotReliableValue(entry.message);
+                    saved.meta.seq = state.nextSeq++;
+                    saved.storedAt = now;
+                    state.messages.push(saved);
+                }
+                pruneHistory(state.messages, now, this.reliable);
+                await this.saveReliableState(reliableRoomStore, room, state);
 
-            const message = {
-                meta: {
-                    type,
-                    id: uuidv7(),
-                    stream: room,
-                    seq: state.nextSeq
-                },
-                data,
-                storedAt: now
-            };
-
-            const storedMessage = this.reliable.storage === 'memory' ? snapshotReliableValue(message) : message;
-            state.nextSeq += 1;
-            state.messages.push(storedMessage);
-            this.pruneReliableState(state, now);
-            await this.saveReliableState(reliableRoomStore, room, state);
-
-            const envelope = this.toReliableEnvelope(message);
-            this.io.to(room).emit('message', envelope);
-            this.log.info(`--> [room:${room}] Sent reliable message: ${type}`, envelope);
-
-            return { id: message.meta.id, seq: message.meta.seq };
-        });
+                for (const { message } of batch.entries) {
+                    this.io.to(room).emit('message', message);
+                    this.log.info(`--> [room:${room}] Sent reliable message: ${message.meta.type}`, message);
+                }
+            });
+            if (disk) this.roomBatches.set(room, batch);
+        }
+        batch.entries.push({ message, stored });
+        await batch.operation;
+        return { id: message.meta.id, seq: message.meta.seq };
     }
 
     runRoomOperation(room, operation) {
+        // A replay must observe only publications queued before it.
+        this.roomBatches.delete(room);
         const previous = this.roomOperations.get(room) || Promise.resolve();
         const current = previous.catch(() => {}).then(operation);
         this.roomOperations.set(room, current);
@@ -397,13 +409,6 @@ export default class SxServer {
         return stored;
     }
 
-    pruneReliableState(state, now) {
-        const cutoff = now - this.reliable.retentionMs;
-        state.messages = state.messages
-            .filter((message) => message.storedAt >= cutoff)
-            .slice(-this.reliable.maxMessagesPerRoom);
-    }
-
     toReliableEnvelope(message) {
         return {
             meta: { ...message.meta },
@@ -415,7 +420,7 @@ export default class SxServer {
         return this.runRoomOperation(room, async () => {
             const state = await this.loadReliableState(room);
             const originalLength = state.messages.length;
-            this.pruneReliableState(state, Date.now());
+            pruneHistory(state.messages, Date.now(), this.reliable);
             if (state.messages.length !== originalLength) {
                 await this.saveReliableState(reliableRoomStore, room, state);
             }
@@ -574,18 +579,11 @@ export default class SxServer {
         return stored;
     }
 
-    pruneReliableClientState(state, now) {
-        const cutoff = now - this.reliable.retentionMs;
-        state.responses = state.responses
-            .filter((response) => response.storedAt >= cutoff)
-            .slice(-this.reliable.maxMessagesPerRoom);
-    }
-
     getReliableClientNextSeq(clientKey) {
         return this.runClientOperation(clientKey, async () => {
             const state = await this.loadReliableClientState(clientKey);
             const originalLength = state.responses.length;
-            this.pruneReliableClientState(state, Date.now());
+            pruneHistory(state.responses, Date.now(), this.reliable);
             if (state.responses.length !== originalLength) {
                 await this.saveReliableState(reliableClientStore, clientKey, state);
             }
@@ -608,10 +606,11 @@ export default class SxServer {
         return this.runClientOperation(socket.reliableClientKey, async () => {
             const state = await this.loadReliableClientState(socket.reliableClientKey);
             const now = Date.now();
-            this.pruneReliableClientState(state, now);
 
             if (meta.seq < state.nextSeq) {
-                const stored = state.responses.find((entry) => entry.seq === meta.seq);
+                pruneHistory(state.responses, now, this.reliable);
+                const firstSeq = state.responses[0]?.seq ?? state.nextSeq;
+                const stored = state.responses[meta.seq - firstSeq];
                 if (!stored) {
                     return {
                         meta: {
@@ -662,7 +661,7 @@ export default class SxServer {
                 response: storedResponse,
                 storedAt: now
             });
-            this.pruneReliableClientState(state, now);
+            pruneHistory(state.responses, now, this.reliable);
             await this.saveReliableState(reliableClientStore, socket.reliableClientKey, state);
             return response;
         });

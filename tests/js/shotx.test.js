@@ -679,10 +679,12 @@ describe('Reliable delivery', function () {
                 nextNumber += 1;
                 deliveries.push(client.send('client-numbered', { number: nextNumber }));
             }
+            const results = Promise.allSettled(deliveries);
             await waitFor(() => !client.isConnected);
             await client.connect('token');
-            if (expectReliable) {
-                await Promise.all(deliveries);
+            for (const result of await results) {
+                if (expectReliable) assert.strictEqual(result.status, 'fulfilled');
+                else if (result.status === 'rejected') assert.match(result.reason.message, /disconnect/i);
             }
 
             nextNumber += 1;

@@ -37,6 +37,7 @@ export default class SxClient {
 
         this.opts = { ...defaultOpts, ...opts };
         this.socket = null;
+        this.connectionAttempt = null;
         this.isConnected = false;
         this.offlineQueue = [];
         this.joinedRooms = new Set(); // Track joined rooms for reconnection
@@ -121,6 +122,8 @@ export default class SxClient {
         const transaction = this.db.transaction([this.storeName], 'readwrite');
         const request = transaction.objectStore(this.storeName).add({
             ...message,
+            url: this.url,
+            path: this.opts.path,
             timestamp: Date.now()
         });
         return new Promise((resolve, reject) => {
@@ -143,23 +146,17 @@ export default class SxClient {
                 request.onerror = () => reject(request.error);
             });
 
-            // Sort by timestamp and add to queue
-            messages.sort((a, b) => a.timestamp - b.timestamp);
-            for (const message of messages) {
-                const { timestamp, id, ...queueMessage } = message;
+            const pending = messages.filter((message) => message.url === this.url && message.path === this.opts.path);
+            pending.sort((a, b) => a.timestamp - b.timestamp);
+            for (const { id, eventName, data, meta } of pending) {
+                const queueMessage = { eventName, data, meta };
                 queueMessage.persistedId = id;
                 // Add null resolve/reject for persisted messages since they can't be serialized
                 queueMessage.resolve = null;
                 queueMessage.reject = null;
                 this.offlineQueue.push(queueMessage);
             }
-
-            if (messages.length > 0) {
-                this.log.info(`> Loaded ${messages.length} persisted messages from IndexedDB:`);
-                messages.forEach((msg, i) => {
-                    this.log.info(`  ${i + 1}. ${msg.meta?.type || msg.eventName} - ${JSON.stringify(msg.data)}`);
-                });
-            }
+            if (pending.length > 0) this.log.info(`> Loaded ${pending.length} persisted messages from IndexedDB`);
         } catch (error) {
             this.log.warn('> Failed to load persisted messages:', error.message);
         }
@@ -438,11 +435,14 @@ export default class SxClient {
     async _adoptReliableServerSequence(nextSeq, epoch = null) {
         await this.reliableOutboxReady;
         const epochChanged = this.reliableOutboundEpoch !== undefined && this.reliableOutboundEpoch !== epoch;
-        if (epochChanged && this.reliableOutbox.size > 0) {
+        const firstPendingSeq = this._firstReliableSequence();
+        const unsentBeforeNegotiation = this.reliableOutboundEpoch === undefined
+            && firstPendingSeq !== nextSeq
+            && [...this.reliableOutbox.values()].every((record) => record.emitted === false);
+        if (this.reliableOutbox.size > 0 && (epochChanged || unsentBeforeNegotiation)) {
             await this._rebaseReliableOutbox(nextSeq, epoch);
             return;
         }
-        const firstPendingSeq = Math.min(...this.reliableOutbox.keys());
         if (Number.isFinite(firstPendingSeq)) {
             if (firstPendingSeq > nextSeq) {
                 const error = new Error(`Reliable client outbox is missing sequence ${nextSeq}`);
@@ -527,12 +527,21 @@ export default class SxClient {
             });
     }
 
+    _firstReliableSequence() {
+        let first = Infinity;
+        for (const seq of this.reliableOutbox.keys()) first = Math.min(first, seq);
+        return first;
+    }
+
     async _flushReliableOutbox() {
         await this.reliableOutboxReady;
+        let seq = this._firstReliableSequence();
         while (this.serverReliable && this.isConnected && this.socket && this.reliableOutbox.size > 0) {
-            let record;
-            for (const pending of this.reliableOutbox.values()) {
-                if (!record || pending.seq < record.seq) record = pending;
+            const record = this.reliableOutbox.get(seq);
+            if (!record) {
+                const error = new Error(`Reliable client outbox is missing sequence ${seq}`);
+                error.code = 'RELIABLE_RESYNC_REQUIRED';
+                throw error;
             }
             if (!record.emitted) await this._markReliableRecordEmitted(record);
             const attempt = await this._emitReliableRecord(record);
@@ -540,11 +549,7 @@ export default class SxClient {
 
             const { response } = attempt;
             if (response?.meta?.code === 'RELIABLE_REPLAY_REQUIRED') {
-                if (!this.reliableOutbox.has(response.meta.expectedSeq)) {
-                    const error = new Error(`Reliable client outbox is missing sequence ${response.meta.expectedSeq}`);
-                    error.code = 'RELIABLE_RESYNC_REQUIRED';
-                    throw error;
-                }
+                seq = response.meta.expectedSeq;
                 continue;
             }
             if (response?.meta?.code === 'RELIABLE_RESYNC_REQUIRED'
@@ -559,6 +564,7 @@ export default class SxClient {
             }
 
             await this._deleteReliableOutboundRecord(record);
+            seq += 1;
             const pending = this.reliableOutboundPending.get(record.seq);
             if (pending) {
                 if (pending.timer) clearTimeout(pending.timer);
@@ -627,33 +633,22 @@ export default class SxClient {
     }
 
     // ============ Internal method to emit a message ============
-    _emitMessage(eventName, data, meta = {}, { timeout } = {}) {
+    async _emitMessage(eventName, data, meta = {}, { timeout } = {}) {
         const ms = timeout ?? this.timeout;
-
-        return new Promise((resolve, reject) => {
-            const message = { meta, data };
-            this.log.info(`> emit: ${eventName}`, message);
-
-            let timer;
-            if (ms > 0) {
-                timer = setTimeout(() => {
-                    reject(new Error(`TIMEOUT: ${meta.type || eventName} (${ms}ms)`));
-                }, ms);
+        const message = { meta, data };
+        this.log.info(`> emit: ${eventName}`, message);
+        const socket = ms > 0 ? this.socket.timeout(ms) : this.socket;
+        let response;
+        try {
+            response = await socket.emitWithAck(eventName, message);
+        } catch (error) {
+            if (ms > 0 && error.message === 'operation has timed out') {
+                throw new Error(`TIMEOUT: ${meta.type || eventName} (${ms}ms)`);
             }
-
-            // Emit event to server
-            this.socket.emit(eventName, message, (response) => {
-                if (timer) clearTimeout(timer);
-                const { meta, data } = response;
-
-                if (!meta.success) {
-                    reject(new Error(meta.error || 'Unknown error'));
-                    return;
-                }
-
-                resolve(data);
-            });
-        });
+            throw error;
+        }
+        if (!response.meta.success) throw new Error(response.meta.error || 'Unknown error');
+        return response.data;
     }
 
     // Process queued messages after reconnection
@@ -798,10 +793,6 @@ export default class SxClient {
         }
         state.buffer.set(seq, message);
 
-        if (seq > state.lastSeq + 1) {
-            this._requestReliableReplay(state, state.lastSeq + 1);
-        }
-
         this._scheduleReliableDrain(state);
     }
 
@@ -838,13 +829,7 @@ export default class SxClient {
             await this._saveReliableCursor(state.room, seq, { epoch: state.epoch });
         }
 
-        const bufferedSeqs = [...state.buffer.keys()];
-        if (bufferedSeqs.length > 0) {
-            const firstBuffered = Math.min(...bufferedSeqs);
-            if (firstBuffered > state.lastSeq + 1) {
-                this._requestReliableReplay(state, state.lastSeq + 1);
-            }
-        }
+        if (state.buffer.size > 0) this._requestReliableReplay(state, state.lastSeq + 1);
     }
 
     _requestReliableReplay(state, fromSeq) {
@@ -918,16 +903,26 @@ export default class SxClient {
 
     // Connect to the server with a token
     async connect(token, { timeout } = {}) {
+        if (this.connectionAttempt) {
+            if (this.connectionAttempt.token !== token) throw new Error('Another connection is in progress');
+            return this.connectionAttempt.promise;
+        }
         if (this.isConnected) {
             return;
         }
 
+        const attempt = { token };
+        this.connectionAttempt = attempt;
         token = token ?? uuidv7();
         const ms = timeout ?? this.timeout;
 
-        return new Promise((resolve, reject) => {
+        attempt.promise = new Promise((resolve, reject) => {
             let retryCount = 0;
             let timer;
+            attempt.cancel = () => {
+                clearTimeout(timer);
+                reject(new Error('Connection cancelled'));
+            };
 
             if (ms > 0) {
                 timer = setTimeout(() => {
@@ -940,6 +935,7 @@ export default class SxClient {
                     this.socket.disconnect();
                 }
                 const reliableId = await this.reliableIdPromise;
+                if (this.connectionAttempt !== attempt) return;
                 this.serverReliable = false;
                 this.reliableReadyPromise = null;
                 this.opts.auth = { token, reliableId, reliableEnabled: this.reliable.enabled };
@@ -991,25 +987,28 @@ export default class SxClient {
                 });
 
                 this.socket.on('auth_success', async (data) => {
+                    if (this.socket !== socket) return;
                     if (timer) clearTimeout(timer);
                     this.log.info('> auth_success', data);
                     if (this.reliable.enabled) {
                         if (!this.reliableReadyPromise) {
                             const error = new Error('Server does not support reliable client delivery');
                             error.code = 'RELIABLE_UNSUPPORTED';
-                            this.socket.disconnect();
+                            socket.disconnect();
                             reject(error);
                             return;
                         }
                         try {
                             await this.reliableReadyPromise;
                         } catch (error) {
-                            this.socket.disconnect();
+                            socket.disconnect();
                             reject(error);
                             return;
                         }
+                        if (this.socket !== socket) return;
                     }
                     await this.processQueue();
+                    if (this.socket !== socket) return;
                     await this.rejoinRooms();
                     this._scheduleReliableOutboxFlush();
                     resolve(data);
@@ -1017,10 +1016,17 @@ export default class SxClient {
             };
 
             attemptConnection().catch(reject);
+        }).finally(() => {
+            if (this.connectionAttempt === attempt) this.connectionAttempt = null;
         });
+        return attempt.promise;
     }
 
     disconnect() {
+        if (this.connectionAttempt) {
+            this.connectionAttempt.cancel();
+            this.connectionAttempt = null;
+        }
         if (this.socket) {
             this.log.info('> Disconnecting');
             this.isConnected = false;
@@ -1048,6 +1054,7 @@ export default class SxClient {
     }
 
     async leave(room) {
+        if (!this.isConnected) this.joinedRooms.delete(room);
         const result = await this.send('sx_leave', { room });
         this.joinedRooms.delete(room); // Remove from tracked rooms
         this.reliableRooms.delete(room);
