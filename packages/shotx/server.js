@@ -1,11 +1,10 @@
 import { Server } from 'socket.io';
 import LemonLog from 'lemonlog';
-import DeepBase from 'deepbase';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { v7 as uuidv7 } from 'uuid';
+import { LogStore, MemoryStore } from './store.js';
 
-const reliableRoomStore = 'sxReliableRooms';
-const reliableClientStore = 'sxReliableClients';
+const logFileName = 'shotx.jsonl';
 const defaultReliableRetentionMs = 24 * 60 * 60 * 1000;
 const defaultReliableMaxMessages = 10_000;
 const reliableStorages = ['memory', 'disk'];
@@ -73,7 +72,6 @@ export default class SxServer {
 
         this.log = new LemonLog("SxServer", debug);
         this.reliable = validateReliableConfig(reliable);
-        this.reliableEpoch = this.reliable.storage === 'memory' ? uuidv7() : null;
 
         const defaultOptions = {
             path: '/shotx/',
@@ -84,26 +82,29 @@ export default class SxServer {
             maxHttpBufferSize: (2 * 1024 * 1024)
         }
         opts = { ...defaultOptions, ...opts };
+        // Socket.IO wraps the existing request listeners, so they must be counted before it attaches.
+        const hasRequestHandler = server.listenerCount('request') > 0;
         this.io = new Server(server, opts);
 
-        if (auto404) {
+        if (auto404 && !hasRequestHandler) {
             server.on('request', (req, res) => {
                 if (req.url && req.url.startsWith(opts.path)) return;
+                if (server.listenerCount('request') > ownListenerCount) return;
                 res.writeHead(404);
                 res.end();
             });
+            const ownListenerCount = server.listenerCount('request');
         }
 
         this.messageHandlers = new Map();
         this.authHandler = this.defaultAuthHandler;
-        this.db = new DeepBase({ path, name: 'shotx', stringify: JSON.stringify });
+        const prune = (entries) => pruneHistory(entries, Date.now(), this.reliable);
+        this.store = new LogStore(join(path, logFileName), { prune, log: this.log });
+        this.reliableStore = this.reliable.storage === 'disk' ? this.store : new MemoryStore({ prune });
         this.roomOperations = new Map();
         this.roomBatches = new Map();
         this.clientOperations = new Map();
-        this.memoryRoomStates = new Map();
-        this.memoryClientStates = new Map();
-        this.reliableSaves = [];
-        this.reliableSaveRunning = false;
+        this.unsavedClientResponses = new Map();
 
         // Configurar middleware de autenticación
         this.io.use(async (socket, next) => {
@@ -191,10 +192,11 @@ export default class SxServer {
 
             try {
                 if (socket.reliableClientEnabled || this.reliable.enabled) {
+                    await this.reliableStore.load();
                     const nextSeq = socket.reliableClientEnabled
                         ? await this.getReliableClientNextSeq(socket.reliableClientKey)
                         : undefined;
-                    socket.emit('sx_reliable_ready', { epoch: this.reliableEpoch, nextSeq });
+                    socket.emit('sx_reliable_ready', { epoch: this.reliableStore.epoch, nextSeq });
                 }
                 socket.emit('auth_success', socket.auth);
             } catch (error) {
@@ -314,12 +316,22 @@ export default class SxServer {
                 } else {
                     // Room is offline, persist the message
                     this.log.info(`--> [room:${room}] Room offline, persisting message: ${type}`, message);
-                    this.db.add(room, { type, data });
+                    const persistence = this._persistRoomMessage(room, type, data);
+                    // Callers may ignore the promise, so a failure must not become an unhandled rejection.
+                    persistence.catch((error) => {
+                        this.log.error(`--> [room:${room}] Failed to persist message: ${type}`, error);
+                    });
+                    return persistence;
                 }
             },
         };
 
         return roomSender;
+    }
+
+    async _persistRoomMessage(room, type, data) {
+        const message = snapshotReliableValue({ type, data });
+        await this.runRoomOperation(room, () => this.store.appendOffline(String(room), message));
     }
 
     async _sendReliableRoomMessage(room, type, data) {
@@ -329,23 +341,19 @@ export default class SxServer {
 
         const disk = this.reliable.storage === 'disk';
         const message = { meta: { type, id: uuidv7(), stream: room }, data };
-        const stored = disk ? snapshotReliableValue(message) : null;
+        const stored = disk ? snapshotReliableValue({ data }) : null;
         let batch = this.roomBatches.get(room);
         if (!batch || batch.entries.length >= this.reliable.maxMessagesPerRoom) {
             batch = { entries: [] };
             batch.operation = this.runRoomOperation(room, async () => {
                 if (this.roomBatches.get(room) === batch) this.roomBatches.delete(room);
-                const state = await this.loadReliableState(room);
-                const now = Date.now();
-                for (const entry of batch.entries) {
-                    entry.message.meta.seq = state.nextSeq;
-                    const saved = entry.stored ?? snapshotReliableValue(entry.message);
-                    saved.meta.seq = state.nextSeq++;
-                    saved.storedAt = now;
-                    state.messages.push(saved);
-                }
-                pruneHistory(state.messages, now, this.reliable);
-                await this.saveReliableState(reliableRoomStore, room, state);
+                let { nextSeq } = await this.reliableStore.read('rooms', room);
+                const storedAt = Date.now();
+                const entries = batch.entries.map(({ message: { meta, data }, stored }) => {
+                    meta.seq = nextSeq++;
+                    return { seq: meta.seq, id: meta.id, type: meta.type, ...(stored ?? snapshotReliableValue({ data })), storedAt };
+                });
+                await this.reliableStore.append('rooms', room, entries);
 
                 for (const { message } of batch.entries) {
                     this.io.to(room).emit('message', message);
@@ -375,61 +383,20 @@ export default class SxServer {
         return current;
     }
 
-    async loadReliableState(room) {
-        if (this.reliable.storage === 'memory') {
-            let state = this.memoryRoomStates.get(room);
-            if (!state) {
-                state = { nextSeq: 1, messages: [] };
-                this.memoryRoomStates.set(room, state);
-            }
-            return state;
-        }
-
-        const stored = await this.db.get(reliableRoomStore, room);
-        if (stored === null) {
-            return { nextSeq: 1, messages: [] };
-        }
-        if (!Number.isSafeInteger(stored.nextSeq) || stored.nextSeq < 1 || !Array.isArray(stored.messages)) {
-            throw new Error(`Corrupt reliable room state: ${room}`);
-        }
-        for (let index = 0; index < stored.messages.length; index += 1) {
-            const message = stored.messages[index];
-            const previous = stored.messages[index - 1];
-            if (!Number.isSafeInteger(message?.meta?.seq)
-                || message.meta.seq < 1
-                || !Number.isSafeInteger(message.storedAt)
-                || message.storedAt < 0
-                || (previous && message.meta.seq !== previous.meta.seq + 1)) {
-                throw new Error(`Corrupt reliable room log: ${room}`);
-            }
-        }
-        if (stored.messages.at(-1)?.meta?.seq >= stored.nextSeq) {
-            throw new Error(`Corrupt reliable room sequence: ${room}`);
-        }
-        return stored;
+    toReliableEnvelope(room, { type, id, seq, data }) {
+        return { meta: { type, id, stream: room, seq }, data };
     }
 
-    toReliableEnvelope(message) {
-        return {
-            meta: { ...message.meta },
-            data: message.data
-        };
-    }
-
-    replayReliableMessages(room, socket, { startSeq, hasCursor, joinSocket = false, epoch = this.reliableEpoch }) {
+    replayReliableMessages(room, socket, { startSeq, hasCursor, joinSocket = false, epoch }) {
         return this.runRoomOperation(room, async () => {
-            const state = await this.loadReliableState(room);
-            const originalLength = state.messages.length;
-            pruneHistory(state.messages, Date.now(), this.reliable);
-            if (state.messages.length !== originalLength) {
-                await this.saveReliableState(reliableRoomStore, room, state);
-            }
+            const { nextSeq, entries } = await this.reliableStore.read('rooms', room);
+            pruneHistory(entries, Date.now(), this.reliable);
 
-            const latestSeq = state.nextSeq - 1;
-            const earliestSeq = state.messages[0]?.meta?.seq ?? state.nextSeq;
+            const latestSeq = nextSeq - 1;
+            const earliestSeq = nextSeq - entries.length;
             const requestedSeq = startSeq ?? earliestSeq;
 
-            if (hasCursor && epoch !== this.reliableEpoch) {
+            if (hasCursor && epoch !== this.reliableStore.epoch) {
                 return {
                     status: 'resync_required',
                     reason: 'server_restarted',
@@ -459,9 +426,9 @@ export default class SxServer {
             }
 
             let replayed = 0;
-            for (const message of state.messages) {
-                if (message.meta.seq < requestedSeq) continue;
-                socket.emit('message', this.toReliableEnvelope(message));
+            for (const entry of entries) {
+                if (entry.seq < requestedSeq) continue;
+                socket.emit('message', this.toReliableEnvelope(room, entry));
                 replayed += 1;
             }
 
@@ -483,112 +450,10 @@ export default class SxServer {
         return current;
     }
 
-    saveReliableState(store, key, state) {
-        if (this.reliable.storage === 'memory') {
-            return Promise.resolve();
-        }
-
-        return new Promise((resolve, reject) => {
-            this.reliableSaves.push({ store, key, state, resolve, reject });
-            if (!this.reliableSaveRunning) {
-                this.reliableSaveRunning = true;
-                setImmediate(() => this.flushReliableSaves());
-            }
-        });
-    }
-
-    async flushReliableSaves() {
-        const entries = this.reliableSaves;
-        this.reliableSaves = [];
-        try {
-            if (entries.length === 1) {
-                const [entry] = entries;
-                await this.db.set(entry.store, entry.key, entry.state);
-            } else if (entries.length > 1) {
-                await this.db.upd((root) => {
-                    if (root === null || typeof root !== 'object' || Array.isArray(root)) {
-                        throw new Error('Corrupt persistence root');
-                    }
-                    for (const entry of entries) {
-                        const stored = root[entry.store];
-                        if (stored !== undefined && stored !== null && (typeof stored !== 'object' || Array.isArray(stored))) {
-                            throw new Error(`Corrupt reliable store: ${entry.store}`);
-                        }
-                        const storeNode = stored ?? {};
-                        Object.defineProperty(storeNode, entry.key, {
-                            value: entry.state,
-                            writable: true,
-                            enumerable: true,
-                            configurable: true
-                        });
-                        Object.defineProperty(root, entry.store, {
-                            value: storeNode,
-                            writable: true,
-                            enumerable: true,
-                            configurable: true
-                        });
-                    }
-                    return root;
-                });
-            }
-            for (const entry of entries) entry.resolve();
-        } catch (error) {
-            for (const entry of entries) entry.reject(error);
-        } finally {
-            if (this.reliableSaves.length > 0) {
-                setImmediate(() => this.flushReliableSaves());
-            } else {
-                this.reliableSaveRunning = false;
-            }
-        }
-    }
-
-    async loadReliableClientState(clientKey) {
-        if (this.reliable.storage === 'memory') {
-            let state = this.memoryClientStates.get(clientKey);
-            if (!state) {
-                state = { nextSeq: 1, responses: [] };
-                this.memoryClientStates.set(clientKey, state);
-            }
-            return state;
-        }
-
-        const stored = await this.db.get(reliableClientStore, clientKey);
-        if (stored === null) {
-            return { nextSeq: 1, responses: [] };
-        }
-        if (!Number.isSafeInteger(stored.nextSeq) || stored.nextSeq < 1 || !Array.isArray(stored.responses)) {
-            throw new Error('Corrupt reliable client state');
-        }
-        for (let index = 0; index < stored.responses.length; index += 1) {
-            const response = stored.responses[index];
-            const previous = stored.responses[index - 1];
-            if (!Number.isSafeInteger(response?.seq)
-                || response.seq < 1
-                || typeof response.id !== 'string'
-                || !Number.isSafeInteger(response.storedAt)
-                || response.storedAt < 0
-                || !response.response?.meta
-                || (previous && response.seq !== previous.seq + 1)) {
-                throw new Error('Corrupt reliable client log');
-            }
-        }
-        if (stored.responses.at(-1)?.seq >= stored.nextSeq) {
-            throw new Error('Corrupt reliable client sequence');
-        }
-        return stored;
-    }
-
     getReliableClientNextSeq(clientKey) {
-        return this.runClientOperation(clientKey, async () => {
-            const state = await this.loadReliableClientState(clientKey);
-            const originalLength = state.responses.length;
-            pruneHistory(state.responses, Date.now(), this.reliable);
-            if (state.responses.length !== originalLength) {
-                await this.saveReliableState(reliableClientStore, clientKey, state);
-            }
-            return state.nextSeq;
-        });
+        return this.runClientOperation(clientKey, async () => (
+            (await this.reliableStore.read('clients', clientKey)).nextSeq
+        ));
     }
 
     handleReliableClientMessage(socket, message) {
@@ -604,20 +469,24 @@ export default class SxServer {
         }
 
         return this.runClientOperation(socket.reliableClientKey, async () => {
-            const state = await this.loadReliableClientState(socket.reliableClientKey);
+            const { nextSeq, entries } = await this.reliableStore.read('clients', socket.reliableClientKey);
             const now = Date.now();
 
-            if (meta.seq < state.nextSeq) {
-                pruneHistory(state.responses, now, this.reliable);
-                const firstSeq = state.responses[0]?.seq ?? state.nextSeq;
-                const stored = state.responses[meta.seq - firstSeq];
+            const unsaved = this.unsavedClientResponses.get(socket.reliableClientKey);
+            if (unsaved?.seq === meta.seq && unsaved.id === meta.id) {
+                return this._saveReliableClientResponse(socket.reliableClientKey, unsaved, unsaved.response);
+            }
+
+            if (meta.seq < nextSeq) {
+                pruneHistory(entries, now, this.reliable);
+                const stored = entries[meta.seq - (nextSeq - entries.length)];
                 if (!stored) {
                     return {
                         meta: {
                             success: false,
                             code: 'RELIABLE_RESYNC_REQUIRED',
                             error: 'Reliable response is no longer retained',
-                            expectedSeq: state.nextSeq
+                            expectedSeq: nextSeq
                         },
                         data: null
                     };
@@ -628,7 +497,7 @@ export default class SxServer {
                             success: false,
                             code: 'RELIABLE_SEQUENCE_CONFLICT',
                             error: 'Reliable sequence already belongs to another message',
-                            expectedSeq: state.nextSeq
+                            expectedSeq: nextSeq
                         },
                         data: null
                     };
@@ -636,40 +505,59 @@ export default class SxServer {
                 return stored.response;
             }
 
-            if (meta.seq > state.nextSeq) {
+            if (meta.seq > nextSeq) {
                 return {
                     meta: {
                         success: false,
                         code: 'RELIABLE_REPLAY_REQUIRED',
                         error: 'Reliable client sequence has a gap',
-                        expectedSeq: state.nextSeq
+                        expectedSeq: nextSeq
                     },
                     data: null
                 };
             }
 
             const handled = await this.executeMessageHandler(socket, meta, data);
-            const response = {
-                meta: { ...handled.meta, reliable: true, seq: meta.seq, id: meta.id },
-                data: handled.data
-            };
-            const storedResponse = this.reliable.storage === 'memory' ? snapshotReliableValue(response) : response;
-            state.nextSeq += 1;
-            state.responses.push({
-                seq: meta.seq,
-                id: meta.id,
-                response: storedResponse,
-                storedAt: now
-            });
-            pruneHistory(state.responses, now, this.reliable);
-            await this.saveReliableState(reliableClientStore, socket.reliableClientKey, state);
-            return response;
+            const delivery = { reliable: true, seq: meta.seq, id: meta.id };
+            let response = { meta: { ...handled.meta, ...delivery }, data: handled.data };
+            let storedResponse;
+            try {
+                storedResponse = snapshotReliableValue(response);
+            } catch (error) {
+                this.log.error(`<-- [${socket.id}] Reliable response cannot be serialized: ${meta.type}`, error);
+                response = { meta: { success: false, code: 2004, error: error.message, ...delivery }, data: null };
+                storedResponse = response;
+            }
+            const entry = { seq: meta.seq, id: meta.id, response: storedResponse, storedAt: now };
+            return this._saveReliableClientResponse(socket.reliableClientKey, entry, response);
         });
     }
 
-    async processRoomMessages(room) {
+    // The handler has already run. If its response cannot be saved, it is kept for the client's
+    // retry so the handler does not run again.
+    async _saveReliableClientResponse(clientKey, entry, response) {
         try {
-            const pendingMessages = await this.db.values(room) || [];
+            await this.reliableStore.append('clients', clientKey, [entry]);
+        } catch (error) {
+            this.log.error('Failed to save a reliable client response:', error);
+            this.unsavedClientResponses.set(clientKey, entry);
+            return {
+                meta: { success: false, code: 'RELIABLE_SAVE_FAILED', error: 'Reliable response could not be saved' },
+                data: null
+            };
+        }
+        this.unsavedClientResponses.delete(clientKey);
+        return response;
+    }
+
+    // Runs as a room operation so messages still being saved are delivered and none is cleared unsent.
+    processRoomMessages(room) {
+        return this.runRoomOperation(room, () => this._deliverOfflineMessages(room));
+    }
+
+    async _deliverOfflineMessages(room) {
+        try {
+            const pendingMessages = await this.store.readOffline(String(room));
 
             if (pendingMessages.length > 0) {
                 this.log.info(`--> [room:${room}] Processing ${pendingMessages.length} pending messages`);
@@ -687,7 +575,7 @@ export default class SxServer {
                 }
 
                 // Clear processed messages
-                await this.db.del(room);
+                await this.store.clearOffline(String(room));
             }
         } catch (error) {
             this.log.error(`Error processing room messages for ${room}:`, error);

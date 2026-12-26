@@ -536,6 +536,7 @@ export default class SxClient {
     async _flushReliableOutbox() {
         await this.reliableOutboxReady;
         let seq = this._firstReliableSequence();
+        let failedSaves = 0;
         while (this.serverReliable && this.isConnected && this.socket && this.reliableOutbox.size > 0) {
             const record = this.reliableOutbox.get(seq);
             if (!record) {
@@ -552,6 +553,14 @@ export default class SxClient {
                 seq = response.meta.expectedSeq;
                 continue;
             }
+            if (response?.meta?.code === 'RELIABLE_SAVE_FAILED') {
+                this.log.warn(`> Server could not save the response for sequence ${record.seq}, retrying`);
+                await this._waitForReliableRetry(failedSaves++);
+                // A reconnection during the wait may have renumbered the outbox.
+                seq = this._firstReliableSequence();
+                continue;
+            }
+            failedSaves = 0;
             if (response?.meta?.code === 'RELIABLE_RESYNC_REQUIRED'
                 || response?.meta?.code === 'RELIABLE_SEQUENCE_CONFLICT') {
                 const error = new Error(response.meta.error);
@@ -595,6 +604,21 @@ export default class SxClient {
             socket.emit(record.eventName, { meta: record.meta, data: record.data }, (response) => {
                 finish({ response });
             });
+        });
+    }
+
+    _waitForReliableRetry(attempt) {
+        const socket = this.socket;
+        if (!socket) return;
+        const ms = Math.min(this.opts.reconnectionDelay * 2 ** attempt, this.opts.reconnectionDelayMax);
+        return new Promise((resolve) => {
+            const finish = () => {
+                clearTimeout(timer);
+                socket.off('disconnect', finish);
+                resolve();
+            };
+            const timer = setTimeout(finish, ms);
+            socket.once('disconnect', finish);
         });
     }
 
@@ -726,7 +750,8 @@ export default class SxClient {
     async _resumeReliableRoom(state, details) {
         state.lastSeq = details.earliestSeq - 1;
         state.epoch = this.reliableServerEpoch;
-        state.buffer.clear();
+        // A new buffer tells a drain waiting on a handler that its sequence belongs to the old history.
+        state.buffer = new Map();
         state.lastReplayFrom = null;
         await this._saveReliableCursor(state.room, state.lastSeq, { replace: true, epoch: state.epoch });
     }
@@ -807,7 +832,8 @@ export default class SxClient {
     async _drainReliableRoom(state) {
         while (state.buffer.has(state.lastSeq + 1)) {
             const seq = state.lastSeq + 1;
-            const message = state.buffer.get(seq);
+            const { buffer } = state;
+            const message = buffer.get(seq);
             const handler = this.messageHandlers.get(message.meta.type);
             if (!handler) {
                 this.log.warn(`> No handler for reliable route: ${message.meta.type}`);
@@ -821,7 +847,8 @@ export default class SxClient {
                 return;
             }
 
-            state.buffer.delete(seq);
+            if (state.buffer !== buffer) continue;
+            buffer.delete(seq);
             state.lastSeq = seq;
             if (state.lastReplayFrom !== null && state.lastSeq >= state.lastReplayFrom) {
                 state.lastReplayFrom = null;
@@ -918,6 +945,7 @@ export default class SxClient {
 
         attempt.promise = new Promise((resolve, reject) => {
             let retryCount = 0;
+            let lastError;
             let timer;
             attempt.cancel = () => {
                 clearTimeout(timer);
@@ -941,6 +969,13 @@ export default class SxClient {
                 this.opts.auth = { token, reliableId, reliableEnabled: this.reliable.enabled };
                 this.socket = io(this.url, this.opts);
                 const socket = this.socket;
+                const willReconnect = () => socket.active && socket.io.reconnection();
+
+                this.socket.io.on('reconnect_failed', () => {
+                    if (timer) clearTimeout(timer);
+                    this.log.warn('> Reconnection attempts exhausted');
+                    reject(lastError);
+                });
 
                 this.socket.on('connect', () => {
                     this.log.info('> connect');
@@ -951,7 +986,8 @@ export default class SxClient {
 
                 this.socket.on('connect_error', (error) => {
                     this.isConnected = false;
-                    if (!socket.active) {
+                    lastError = error;
+                    if (!willReconnect()) {
                         if (timer) clearTimeout(timer);
                         this.log.warn(`> Connection rejected: ${error.message}`);
                         reject(error);
@@ -963,11 +999,16 @@ export default class SxClient {
                     // Don't reject, let Socket.IO handle reconnection
                 });
 
-                this.socket.on('disconnect', () => {
+                this.socket.on('disconnect', (reason) => {
                     this.log.info('> disconnect');
                     this.isConnected = false;
                     this.serverReliable = false;
                     this.reliableReadyPromise = null;
+                    lastError = new Error(`Disconnected while connecting: ${reason}`);
+                    if (!willReconnect()) {
+                        if (timer) clearTimeout(timer);
+                        reject(lastError);
+                    }
                 });
 
                 this.socket.on('sx_reliable_ready', ({ nextSeq, epoch = null }) => {
@@ -994,15 +1035,15 @@ export default class SxClient {
                         if (!this.reliableReadyPromise) {
                             const error = new Error('Server does not support reliable client delivery');
                             error.code = 'RELIABLE_UNSUPPORTED';
-                            socket.disconnect();
                             reject(error);
+                            socket.disconnect();
                             return;
                         }
                         try {
                             await this.reliableReadyPromise;
                         } catch (error) {
-                            socket.disconnect();
                             reject(error);
+                            socket.disconnect();
                             return;
                         }
                         if (this.socket !== socket) return;

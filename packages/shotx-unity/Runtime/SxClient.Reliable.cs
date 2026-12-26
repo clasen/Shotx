@@ -246,6 +246,7 @@ namespace Shotx
 
         private async Task FlushOutbox()
         {
+            var failedSaves = 0;
             try
             {
                 while (true)
@@ -272,6 +273,16 @@ namespace Shotx
                     var reply = await Transmit(socket, message).ConfigureAwait(false);
                     if (await Task.WhenAny(reply, ended).ConfigureAwait(false) != reply || ended.IsCompleted) return;
                     var response = await reply.ConfigureAwait(false);
+
+                    // The handler ran, but the server could not save its response and expects the same message again.
+                    if ((response?["meta"] as JObject)?["code"]?.ToString() == "RELIABLE_SAVE_FAILED")
+                    {
+                        SxLog.Warn($"Server could not save the response for sequence {seq}, retrying");
+                        var delay = Math.Min(Options.ReconnectionDelay * Math.Pow(2, failedSaves++), Options.ReconnectionDelayMax);
+                        await Task.WhenAny(ended, Task.Delay(TimeSpan.FromMilliseconds(delay))).ConfigureAwait(false);
+                        continue;
+                    }
+                    failedSaves = 0;
 
                     lock (_gate)
                     {
@@ -409,7 +420,8 @@ namespace Shotx
             if (!ValidSequence(details["earliestSeq"], 1)) throw new InvalidOperationException("Invalid reliable room history");
             state.LastSeq = (long)details["earliestSeq"] - 1;
             state.Epoch = _serverEpoch;
-            state.Buffer.Clear();
+            // A new buffer tells a drain waiting on a handler that its sequence belongs to the old history.
+            state.Buffer = new SortedDictionary<long, JObject>();
             SaveCursor(state.Room, state.LastSeq.Value, state.Epoch);
         }
 
@@ -471,6 +483,7 @@ namespace Shotx
         private async Task DrainRoom(ReliableRoom state)
         {
             var handlerFailed = false;
+            SortedDictionary<long, JObject> buffer = null;
             try
             {
                 while (true)
@@ -482,7 +495,8 @@ namespace Shotx
                     {
                         if (!IsCurrent(state)) return;
                         seq = state.LastSeq.Value + 1;
-                        if (!state.Buffer.TryGetValue(seq, out message)) return;
+                        buffer = state.Buffer;
+                        if (!buffer.TryGetValue(seq, out message)) return;
                         var type = (string)message["meta"]["type"];
                         if (!_handlers.TryGetValue(type, out handler))
                         {
@@ -506,9 +520,10 @@ namespace Shotx
                     lock (_gate)
                     {
                         if (!IsCurrent(state)) return;
+                        if (state.Buffer != buffer) continue;
                         SaveCursor(state.Room, seq, state.Epoch);
                         state.LastSeq = seq;
-                        state.Buffer.Remove(seq);
+                        buffer.Remove(seq);
                     }
                 }
             }
@@ -522,7 +537,7 @@ namespace Shotx
                 lock (_gate)
                 {
                     state.Draining = false;
-                    if (!handlerFailed) ScheduleRoom(state);
+                    if (!handlerFailed || state.Buffer != buffer) ScheduleRoom(state);
                 }
             }
         }
@@ -631,7 +646,7 @@ namespace Shotx
             internal string Epoch;
             internal bool Draining;
             internal bool Replaying;
-            internal readonly SortedDictionary<long, JObject> Buffer = new SortedDictionary<long, JObject>();
+            internal SortedDictionary<long, JObject> Buffer = new SortedDictionary<long, JObject>();
         }
     }
 }

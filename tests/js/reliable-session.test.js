@@ -41,7 +41,7 @@ async function fixture(t) {
                     while (sx.roomOperations.size || sx.clientOperations.size) {
                         await Promise.allSettled([...sx.roomOperations.values(), ...sx.clientOperations.values()]);
                     }
-                    await sx.db.dispose();
+                    await sx.store.flush();
                 }
             };
             servers.push(server);

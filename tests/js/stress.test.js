@@ -97,12 +97,10 @@ async function startServer(t, { reliable } = {}) {
                 httpServer.closeAllConnections?.();
             });
         }
-        // JsonDriver.dispose() flushes the file and releases the cached instance.
-        await sxServer.db.dispose();
+        await sxServer.store.flush();
         await rm(dir, { recursive: true, force: true });
     });
 
-    await sxServer.db.connect();
     const port = await new Promise((resolve, reject) => {
         httpServer.once('error', reject);
         httpServer.listen(0, HOST, () => {

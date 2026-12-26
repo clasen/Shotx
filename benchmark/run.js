@@ -63,7 +63,7 @@ async function runRound(mode, round) {
     });
 
     try {
-        await server.db.connect();
+        await server.store.load();
         await new Promise((resolve, reject) => {
             httpServer.once('error', reject);
             httpServer.listen(0, '127.0.0.1', resolve);
@@ -136,7 +136,7 @@ async function runRound(mode, round) {
 
         await requests(config.warmupMessages);
         await fanout(config.warmupMessages, 'warmup');
-        const storeFile = join(directory, 'shotx.json');
+        const storeFile = join(directory, 'shotx.jsonl');
         const storeBytesBefore = (await stat(storeFile)).size;
         const memoryBefore = process.memoryUsage();
         const cpuBefore = process.cpuUsage();
@@ -164,7 +164,7 @@ async function runRound(mode, round) {
         while (server.roomOperations.size > 0 || server.clientOperations.size > 0) {
             await Promise.allSettled([...server.roomOperations.values(), ...server.clientOperations.values()]);
         }
-        await server.db.dispose();
+        await server.store.flush();
         await rm(directory, { recursive: true, force: true });
     }
 }
@@ -194,7 +194,7 @@ console.log(JSON.stringify({
         requestResponse: 'One outstanding request per client; latency measured from send to validated ACK',
         broadcast: 'Burst to one room; throughput counts actual client deliveries; latency includes server queue time',
         memory: 'Whole-process snapshots without forced GC; include clients, harness and prior rounds; not comparable server memory measurements',
-        persistence: 'Memory keeps reliable history in the server instance; disk uses the installed DeepBase JSON driver and rewrites the growing store per commit; not a steady-state or crash-durability test'
+        persistence: 'Memory keeps reliable history in the server instance; disk appends each commit to a JSON Lines log without fsync; not a steady-state or crash-durability test'
     },
     config,
     results

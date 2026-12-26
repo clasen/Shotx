@@ -1,5 +1,7 @@
 import { createServer } from 'http';
-import { resolve as resolvePath } from 'node:path';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join as joinPath } from 'node:path';
 import { describe, it, before, after } from 'node:test';
 import assert from 'assert';
 import { SxServer } from 'shotx';
@@ -7,12 +9,15 @@ import SxClient from 'shotx/client';
 
 // ============ Helper ============
 
+const directory = mkdtempSync(joinPath(tmpdir(), 'shotx-test-'));
+after(() => rmSync(directory, { recursive: true, force: true }));
+
 function createTestServer(serverOpts = {}, sxOpts = {}) {
     return new Promise((resolve) => {
         const httpServer = createServer();
         const sxServer = new SxServer(httpServer, serverOpts, {
             debug: 'none',
-            path: resolvePath(import.meta.dirname, '..', 'db'),
+            path: directory,
             ...sxOpts
         });
         httpServer.listen(0, () => {
@@ -274,9 +279,7 @@ describe('Timeout', function () {
     describe('connect timeout', function () {
         it('should timeout when server does not respond in time', async function () {
             // Connect to a port that is not listening
-            const client = new SxClient('http://localhost:1', {
-                reconnection: false,
-            }, { debug: 'none' });
+            const client = new SxClient('http://localhost:1', {}, { debug: 'none' });
 
             await assert.rejects(
                 () => client.connect('token', { timeout: 500 }),
@@ -719,7 +722,6 @@ describe('Reliable delivery', function () {
             Array.from({ length: result.lastNumber }, (_, index) => index + 1)
         );
 
-        await sxServer.db.del('sxReliableRooms', room);
         await cleanup(httpServer, client);
     });
 
@@ -745,7 +747,6 @@ describe('Reliable delivery', function () {
             Array.from({ length: result.lastNumber }, (_, index) => index + 1)
         );
 
-        await sxServer.db.del('sxReliableClients', JSON.stringify(['test-principal', clientId]));
         await cleanup(httpServer, client);
     });
 
@@ -766,7 +767,6 @@ describe('Reliable delivery', function () {
         assert.ok(clientResult.deliveredWhileConnected.every((number) => clientResult.handled.includes(number)));
         assert.ok(clientResult.handled.length < clientResult.lastNumber);
 
-        await sxServer.db.del('sxReliableRooms', room);
         await cleanup(httpServer, client);
     });
 
@@ -786,7 +786,6 @@ describe('Reliable delivery', function () {
         assert.deepStrictEqual(roomResult.received, roomResult.deliveredWhileConnected);
         assert.ok(roomResult.received.length < roomResult.lastNumber);
 
-        await sxServer.db.del('sxReliableClients', JSON.stringify([null, clientId]));
         await cleanup(httpServer, client);
     });
 
@@ -812,7 +811,6 @@ describe('Reliable delivery', function () {
         assert.deepStrictEqual(await delivery, { value: 'saved', executions: 1 });
         assert.strictEqual(executions, 1);
 
-        await sxServer.db.del('sxReliableClients', JSON.stringify(['test-principal', clientId]));
         await cleanup(httpServer, client);
     });
 
@@ -834,7 +832,6 @@ describe('Reliable delivery', function () {
         assert.strictEqual(await client.send('next-command', {}), 2);
         assert.strictEqual(client.reliableOutbox.size, 0);
 
-        await sxServer.db.del('sxReliableClients', JSON.stringify(['test-principal', clientId]));
         await cleanup(httpServer, client);
     });
 
@@ -855,7 +852,7 @@ describe('Reliable delivery', function () {
         const secondHttpServer = createServer();
         const secondSxServer = new SxServer(secondHttpServer, {}, {
             debug: 'none',
-            path: resolvePath(import.meta.dirname, '..', 'db'),
+            path: directory,
             reliable
         });
         secondSxServer.onMessage('client-restart', (data, socket, meta) => {
@@ -867,7 +864,6 @@ describe('Reliable delivery', function () {
         await client.send('client-restart', { number: 2 });
         assert.deepStrictEqual(sequences, [1, 2]);
 
-        await secondSxServer.db.del('sxReliableClients', JSON.stringify(['test-principal', clientId]));
         await cleanup(secondHttpServer, client);
     });
 
@@ -890,7 +886,6 @@ describe('Reliable delivery', function () {
         await client.send('recreated-client-message', { number: 2 });
         assert.deepStrictEqual(sequences, [1, 2]);
 
-        await sxServer.db.del('sxReliableClients', JSON.stringify(['test-principal', clientId]));
         await cleanup(httpServer, client);
     });
 
@@ -915,8 +910,6 @@ describe('Reliable delivery', function () {
             { owner: 'second', userId: 'second-user', seq: 1 }
         ]);
 
-        await sxServer.db.del('sxReliableClients', JSON.stringify(['first-user', 'shared-device']));
-        await sxServer.db.del('sxReliableClients', JSON.stringify(['second-user', 'shared-device']));
         firstClient.disconnect();
         secondClient.disconnect();
         await cleanup(httpServer);
@@ -937,21 +930,21 @@ describe('Reliable delivery', function () {
         });
         assert.throws(
             () => new SxServer(invalidHttpServer, {}, {
-                path: resolvePath(import.meta.dirname, '..', 'db'),
+                path: directory,
                 reliable: { enabled: 'yes' }
             }),
             /reliable\.enabled/
         );
         assert.throws(
             () => new SxServer(invalidHttpServer, {}, {
-                path: resolvePath(import.meta.dirname, '..', 'db'),
+                path: directory,
                 reliable: { enabled: true, retentionMs: 0 }
             }),
             /reliable\.retentionMs/
         );
         assert.throws(
             () => new SxServer(invalidHttpServer, {}, {
-                path: resolvePath(import.meta.dirname, '..', 'db'),
+                path: directory,
                 reliable: {
                     enabled: true,
                     maxMessagesPerRoom: 0
@@ -961,7 +954,7 @@ describe('Reliable delivery', function () {
         );
         assert.throws(
             () => new SxServer(invalidHttpServer, {}, {
-                path: resolvePath(import.meta.dirname, '..', 'db'),
+                path: directory,
                 reliable: { enabled: true, identity: 'user-id' }
             }),
             /reliable\.identity/
@@ -1065,7 +1058,6 @@ describe('Reliable delivery', function () {
         await waitFor(() => received.length === 3);
         assert.deepStrictEqual(received, [1, 2, 3]);
 
-        await sxServer.db.del('sxReliableRooms', room);
         await cleanup(httpServer, client);
     });
 
@@ -1131,7 +1123,6 @@ describe('Reliable delivery', function () {
         assert.deepStrictEqual(metadata.map(({ seq }) => seq), [1, 2, 3]);
         assert.strictEqual(new Set(metadata.map(({ id }) => id)).size, 3);
 
-        await sxServer.db.del('sxReliableRooms', room);
         await cleanup(httpServer, client);
     });
 
@@ -1159,7 +1150,6 @@ describe('Reliable delivery', function () {
         await waitFor(() => steps.length === 4);
         assert.deepStrictEqual(steps, ['start-1', 'end-1', 'start-2', 'end-2']);
 
-        await sxServer.db.del('sxReliableRooms', room);
         await cleanup(httpServer, client);
     });
 
@@ -1192,7 +1182,6 @@ describe('Reliable delivery', function () {
 
         firstClient.disconnect();
         secondClient.disconnect();
-        await sxServer.db.del('sxReliableRooms', room);
         await cleanup(httpServer);
     });
 
@@ -1218,7 +1207,6 @@ describe('Reliable delivery', function () {
         assert.strictEqual(next.seq, 3);
         assert.deepStrictEqual(received, [1, 2, 3]);
 
-        await secondServer.sxServer.db.del('sxReliableRooms', room);
         await cleanup(secondServer.httpServer, client);
     });
 
@@ -1246,7 +1234,6 @@ describe('Reliable delivery', function () {
         const serverSocket = [...sxServer.io.sockets.sockets.values()][0];
         assert.strictEqual(serverSocket.rooms.has(room), true);
 
-        await sxServer.db.del('sxReliableRooms', room);
         await cleanup(httpServer, client);
     });
 
@@ -1301,8 +1288,6 @@ describe('Reliable delivery', function () {
             assert.ok(received.includes('recovered'));
         } finally {
             releaseAuth();
-            await sxServer.db.del('sxReliableRooms', room);
-            await sxServer.db.del('sxReliableRooms', otherRoom);
             await cleanup(httpServer, client);
         }
     });
@@ -1339,7 +1324,6 @@ describe('Reliable delivery', function () {
         assert.strictEqual(serverSocket.rooms.has(room), true);
         assert.strictEqual(client.joinedRooms.has(room), true);
 
-        await sxServer.db.del('sxReliableRooms', room);
         await cleanup(httpServer, client);
     });
 });

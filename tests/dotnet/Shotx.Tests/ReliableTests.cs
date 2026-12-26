@@ -203,6 +203,60 @@ namespace Shotx.Tests
             Assert.That(handled, Is.EqualTo(new[] { "a", "b" }));
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task ServerRestartDuringHandler_DeliversWholeNewHistory(bool handlerFails)
+        {
+            var room = Room();
+            using var server = new TestServer("reliable");
+            var receiver = Client(url: server.Url);
+            var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var blocked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var received = new List<string>();
+            var resync = Received(receiver, "sx_resync_required");
+            receiver.OnMessage("notice", async (data, meta) =>
+            {
+                if ((string)data == "old3")
+                {
+                    blocked.TrySetResult(true);
+                    await gate.Task;
+                    if (handlerFails) throw new InvalidOperationException("handler failed");
+                }
+                lock (received) received.Add((string)data);
+            });
+            await receiver.Connect("valid");
+            await receiver.Join(room);
+            var before = Client(url: server.Url);
+            await before.Connect("valid");
+            foreach (var data in new[] { "old1", "old2", "old3" }) await Broadcast(before, room, data);
+            await WithPatience(blocked.Task);
+            before.Dispose();
+
+            server.Restart();
+            await WithPatience(resync);
+            var after = Client(url: server.Url);
+            await after.Connect("valid");
+            foreach (var data in new[] { "new1", "new2", "new3" }) await Broadcast(after, room, data);
+            await Task.Delay(200);
+            gate.SetResult(true);
+
+            var finished = handlerFails ? new[] { "old1", "old2" } : new[] { "old1", "old2", "old3" };
+            var expected = finished.Concat(new[] { "new1", "new2", "new3" }).ToArray();
+            await WaitUntil(() => { lock (received) return received.Count >= expected.Length; });
+            Assert.That(received, Is.EqualTo(expected));
+        }
+
+        [Test]
+        public async Task ReliableSend_RetriesFailedSaveWithoutRunningHandlerTwice()
+        {
+            var key = Guid.NewGuid().ToString();
+            var client = Client(send: true);
+            await client.Connect("valid");
+
+            Assert.That((int)await WithPatience(client.Send("count_unsaved", new { key })), Is.EqualTo(1));
+            Assert.That((int)await client.Send("counts", new { key }), Is.EqualTo(1));
+        }
+
         [Test]
         public async Task ReliableSend_ResolvesWithHandlerResultAndErrors()
         {
@@ -331,9 +385,9 @@ namespace Shotx.Tests
             Assert.That(Client(path).CorruptStatePath, Is.Null);
         }
 
-        private SxClient Client(string statePath = null, bool send = false, string id = null)
+        private SxClient Client(string statePath = null, bool send = false, string id = null, string url = null)
         {
-            var client = new SxClient(_server.Url, new SxClientOptions
+            var client = new SxClient(url ?? _server.Url, new SxClientOptions
             {
                 Timeout = Patience,
                 ReconnectionDelay = 100,

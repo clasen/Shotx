@@ -262,6 +262,8 @@ const sxServer = new SxServer(server, {}, {
 
 `storage` controls both room history and cached client responses, including when only clients enable reliable sending. Disk storage saves messages before emission and responses before acknowledgement. Memory storage ignores existing reliable disk history without deleting it. `path` remains required for the existing offline-room persistence; browser IndexedDB storage is independent of this server option.
 
+The server appends offline messages and disk history to `shotx.jsonl` inside `path`, and rewrites the file without expired entries once it doubles in size. Its state is also held in memory. Data saved by Shotx 1.8.5 or earlier in `shotx.json` is neither read nor deleted: offline messages waiting there are not delivered, and reliable clients continue on the new history as they do after a memory restart. Saved data survives a process crash, but the log is not flushed with `fsync` on every write, so a power loss can lose the most recent messages.
+
 Recreating a memory server starts a new history. Clients with previous room cursors do not mistake reused sequence numbers for messages they already processed: they resume the room from the new retained history automatically and report the gap to the `sx_resync_required` handler with reason `server_restarted`. Outbound clients adopt the new sequence automatically and stay connected. Pending commands that were never emitted are renumbered onto the new history and delivered with their original `meta.id`. Commands that were emitted but not acknowledged may already have run, so the client drops them instead of repeating them; a caller still awaiting one receives `RELIABLE_RESYNC_REQUIRED`.
 
 In browsers, Shotx generates a UUIDv7 client ID and persists it in IndexedDB by server URL. An explicit, non-secret ID overrides the generated one when separate logical consumers are needed:
@@ -274,25 +276,25 @@ const client = new SxClient('http://localhost:3000', {}, {
 
 For server-to-client delivery, the cursor advances only after the client message handler resolves. A new consumer without a saved cursor receives the currently retained room history. Non-browser consumers can restore a durable cursor explicitly with `join(room, { afterSeq })`.
 
-For client-to-server delivery, the client retains each application message before sending it, using IndexedDB in browsers and memory in Node.js. The server processes messages in sequence and retains the handler response in the selected storage before acknowledging them. If the connection closes after the handler runs but before the acknowledgement arrives, the client resends the same UUIDv7 and sequence; while that history is retained, the server returns the stored response without running the handler again. Internal Shotx control messages are not part of the application sequence.
+For client-to-server delivery, the client retains each application message before sending it, using IndexedDB in browsers and memory in Node.js. The server processes messages in sequence and retains the handler response in the selected storage before acknowledging them. If the connection closes after the handler runs but before the acknowledgement arrives, the client resends the same UUIDv7 and sequence; while that history is retained, the server returns the stored response without running the handler again. A result that cannot be serialized to JSON is acknowledged as error `2004`. If the server fails to write the response to disk, the client retries the same message with its reconnection delays and the server saves the original response without running the handler again. Internal Shotx control messages are not part of the application sequence.
 
 Each logical consumer tracks a broadcast room independently; one consumer's progress never acknowledges messages for another. Browser clients using the generated ID share one logical installation per server URL. Broadcast subscribers and authenticated users that must advance independently should configure distinct `reliable.id` values. A server can additionally provide `reliable.identity(auth, socket)` to scope client sequences by authenticated principal even when its own `enabled` flag is `false`. The identity must be stable and non-secret; never use or persist the authentication token itself. In Node.js, an explicit ID lets a recreated client adopt the server's next sequence when no messages are pending, but the in-memory outbox does not survive a process crash. Normal gaps inside retention are replayed transparently. If a cursor falls outside retained history (`cursor_expired`, `cursor_ahead` or `server_restarted`), the messages it missed are no longer available, so the client resumes from the oldest retained message and calls the optional `sx_resync_required` handler with `room`, `reason`, `earliestSeq` and `latestSeq`. Applications that keep their own state can use it to reconcile; nothing else is required.
 
-Reliable delivery provides ordered at-least-once transport with deduplication while history remains available inside the configured retention window. It cannot make arbitrary external side effects exactly-once across a process crash; handlers that call an external system should pass `meta.id` as that system's idempotency key. Disk storage requires a single `SxServer` writer for the DeepBase file. Memory history belongs to one server instance, so reconnecting clients must return to that instance to replay it. Multi-process deployments need a shared transactional sequence, inbox, and room log store.
+Reliable delivery provides ordered at-least-once transport with deduplication while history remains available inside the configured retention window. It cannot make arbitrary external side effects exactly-once across a process crash; handlers that call an external system should pass `meta.id` as that system's idempotency key. Each `path` requires a single `SxServer` writer; saves are rejected if another writer changes the log. Memory history belongs to one server instance, so reconnecting clients must return to that instance to replay it. Multi-process deployments need a shared transactional sequence, inbox, and room log store.
 
 ## Benchmark
 
 Run `pnpm benchmark` to compare normal delivery with reliable delivery in memory and on disk. One process hosts the server and 20 WebSocket clients over loopback. In each round, each client sends 200 requests, waiting for each ACK before sending the next request. The server then publishes a burst of 200 messages to one room shared by all 20 clients. Each mode totals 4,000 requests and 4,000 room deliveries per round, with a 256-byte payload.
 
-The table shows the median of three rounds with Shotx 1.8.5, DeepBase 4.1.3 and Node.js 22.23.2 on an Apple M4 Max.
+The table shows the median of three rounds with Node.js 22.23.2 on an Apple M4 Max.
 
 | Mode | Requests with ACK/s | ACK latency p95 | Room deliveries/s |
 | --- | ---: | ---: | ---: |
-| Normal | 39,269 | 0.64 ms | 232,743 |
-| Reliable, memory | 31,986 | 0.94 ms | 212,344 |
-| Reliable, disk | 1,178 | 28.88 ms | 142,484 |
+| Normal | 42,607 | 0.56 ms | 275,216 |
+| Reliable, memory | 35,382 | 0.78 ms | 228,693 |
+| Reliable, disk | 25,793 | 0.90 ms | 238,077 |
 
-Shotx batches concurrent publications to the same room into one disk write before broadcasting them. The DeepBase JSON driver rewrites its growing store on each commit, so sending one message at a time and awaiting each write can yield much lower throughput. These results measure short local bursts. Sustained throughput and crash durability require separate tests.
+Shotx batches concurrent publications to the same room into one disk write before broadcasting them. Each write appends only the new messages, so its cost does not grow with the stored history. Rewriting the log to discard expired entries briefly delays the writes that arrive meanwhile. These results measure short local bursts. Sustained throughput and crash durability require separate tests.
 
 ## API Documentation
 
@@ -306,8 +308,8 @@ new SxServer(server, opts, { path, auto404, debug, reliable })
 ```
 - `server` (required): An instance of an HTTP(s) server that Socket.IO will attach to.
 - `opts` (optional): Socket.IO server options. CORS is configured by default to allow all origins.
-- `path` (required): Absolute directory where Shotx stores its DeepBase `shotx.json` file.
-- `auto404` (optional): Automatically respond with 404 to non-Shotx HTTP requests. Defaults to `true`.
+- `path` (required): Absolute directory where Shotx stores its `shotx.jsonl` log. Each server needs its own directory.
+- `auto404` (optional): Automatically respond with 404 to non-Shotx HTTP requests. Defaults to `true`. It stays inactive when the HTTP server has another `request` listener, which must then answer every other request.
 - `debug` (optional): Log level for the server instance. Defaults to `'none'`. See [Logging](#logging).
 - `reliable` (optional): Reliable configuration for messages sent by this server. `enabled` defaults to `false`. `storage` accepts `'memory'` (default) or `'disk'` and applies to room history and cached client responses. `retentionMs` defaults to 24 hours and `maxMessagesPerRoom` defaults to 10,000; both also govern cached responses for reliable clients. Optional `identity(auth, socket)` scopes incoming client sequences by authenticated principal.
 
@@ -320,7 +322,7 @@ new SxServer(server, opts, { path, auto404, debug, reliable })
   Register a handler for a given message type. When a message with a matching type is received, the provided handler function is invoked with `(data, socket, meta)` parameters.
 
 - **to(room: string): Object**  
-  Returns an object with the existing `send` method. When reliable delivery is enabled on the server, `send` returns a promise and retains a sequenced message in the selected storage before emitting it. Otherwise, it retains the legacy offline-room behavior.
+  Returns an object with the existing `send` method. When reliable delivery is enabled on the server, `send` returns a promise and retains a sequenced message in the selected storage before emitting it. Otherwise, it retains the legacy offline-room behavior: a message to an empty room is persisted, and `send` returns a promise that rejects if it could not be saved.
 
 - **setupListeners()**  
   Automatically configures event listeners for client connection, message reception, disconnection, and error handling. Called automatically in constructor.
@@ -351,7 +353,7 @@ new SxClient(url, opts, { debug, timeout, reliable })
 **Methods**
 
 - **connect(token?: string, opts?: { timeout?: number }): Promise<any>**  
-  Connect to the server with the provided token. If no token is provided, generates a UUID. Returns a promise that resolves when authentication succeeds. Rejects with `TIMEOUT` error if `timeout` ms elapse before auth succeeds.
+  Connect to the server with the provided token. If no token is provided, generates a UUID. Returns a promise that resolves when authentication succeeds. Rejects with `TIMEOUT` error if `timeout` ms elapse before auth succeeds. Also rejects when Socket.IO will not retry: the server closes the connection before auth completes, `reconnection` is `false`, or `reconnectionAttempts` are exhausted.
 
 - **disconnect()**  
   Disconnects from the server and stops all communication.
@@ -439,6 +441,7 @@ All messages use a standardized format:
 - `RELIABLE_REPLAY_REQUIRED`: The server is missing an earlier client sequence and requests replay
 - `RELIABLE_RESYNC_REQUIRED`: A cached client response is outside the retention window, or an emitted command was dropped after the server history changed
 - `RELIABLE_SEQUENCE_CONFLICT`: A client sequence was reused with a different message ID
+- `RELIABLE_SAVE_FAILED`: The server could not write a handler response to disk; the client retries automatically
 - `RELIABLE_ID_REQUIRED`: A reliable client did not provide its logical client ID during authentication
 - `RELIABLE_IDENTITY_REQUIRED`: `reliable.identity` did not return a stable authenticated identity
 - `RELIABLE_CONFIG_INVALID`: A client sent an invalid reliable handshake option
@@ -555,7 +558,6 @@ To test IndexedDB persistence in browser:
 
 - `socket.io`: WebSocket communication
 - `socket.io-client`: Client-side WebSocket communication
-- `deepbase`: Message server persistence for offline rooms
 - `lemonlog`: Structured logging
 - `uuid`: UUID generation for message IDs
 

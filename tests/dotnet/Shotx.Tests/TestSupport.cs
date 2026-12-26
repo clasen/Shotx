@@ -10,26 +10,41 @@ namespace Shotx.Tests
 {
     internal sealed class TestServer : IDisposable
     {
-        private readonly Process _process;
+        private readonly string _mode;
+        private Process _process;
 
         public TestServer(string mode = null)
         {
-            var script = Path.Combine(TestDirectory(), "server.mjs");
-            _process = Process.Start(new ProcessStartInfo("node", mode == null ? script : $"{script} {mode}")
-            {
-                RedirectStandardOutput = true,
-                UseShellExecute = false
-            });
-            var port = _process.StandardOutput.ReadLine();
-            Assert.That(port, Does.Match(@"^\d+$"), "test server did not report its port");
-            Url = $"http://localhost:{port}";
+            _mode = mode;
+            Url = $"http://localhost:{Start()}";
         }
 
         public string Url { get; }
 
+        // A new process on the same port starts a new memory history.
+        public void Restart()
+        {
+            Dispose();
+            Start(new Uri(Url).Port.ToString());
+        }
+
+        private string Start(string port = "0")
+        {
+            var script = Path.Combine(TestDirectory(), "server.mjs");
+            _process = Process.Start(new ProcessStartInfo("node", $"{script} {_mode ?? "default"} {port}")
+            {
+                RedirectStandardOutput = true,
+                UseShellExecute = false
+            });
+            var reported = _process.StandardOutput.ReadLine();
+            Assert.That(reported, Does.Match(@"^\d+$"), "test server did not report its port");
+            return reported;
+        }
+
         public void Dispose()
         {
             _process.Kill();
+            _process.WaitForExit();
             _process.Dispose();
         }
 
