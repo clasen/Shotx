@@ -35,4 +35,4 @@ jobs:
         run: |
           pnpm pack:npm
           tar -tzf shotx-*.tgz | sort > "$RUNNER_TEMP/files.txt"
-          printf '%s\n' package/README.md package/client.js package/index.js package/package.json package/server.js | diff - "$RUNNER_TEMP/files.txt"
+          printf '%s\n' package/README.md package/client.js package/index.js package/package.json package/server.js package/store.js | diff - "$RUNNER_TEMP/files.txt"
