@@ -35,7 +35,7 @@ const RELIABLE_CONFIG = Object.freeze({
 
 const DELIVERY_MODES = Object.freeze([
     Object.freeze({ name: 'plain delivery', reliable: undefined, clientReliable: false }),
-    Object.freeze({ name: 'reliable memory delivery', reliable: RELIABLE_CONFIG, clientReliable: true }),
+    Object.freeze({ name: 'reliable memory delivery', reliable: { ...RELIABLE_CONFIG, storage: 'memory' }, clientReliable: true }),
     Object.freeze({ name: 'reliable disk delivery', reliable: { ...RELIABLE_CONFIG, storage: 'disk' }, clientReliable: true })
 ]);
 

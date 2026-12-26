@@ -7,6 +7,7 @@ import { LogStore, MemoryStore } from './store.js';
 const logFileName = 'shotx.jsonl';
 const defaultReliableRetentionMs = 24 * 60 * 60 * 1000;
 const defaultReliableMaxMessages = 10_000;
+const defaultReliableStorage = 'disk';
 const reliableStorages = ['memory', 'disk'];
 
 function snapshotReliableValue(value) {
@@ -27,7 +28,7 @@ function validateReliableConfig(reliable) {
             retentionMs: defaultReliableRetentionMs,
             maxMessagesPerRoom: defaultReliableMaxMessages,
             identity: null,
-            storage: 'memory'
+            storage: defaultReliableStorage
         };
     }
     if (!reliable || typeof reliable !== 'object') {
@@ -56,7 +57,7 @@ function validateReliableConfig(reliable) {
         retentionMs: reliable.retentionMs ?? defaultReliableRetentionMs,
         maxMessagesPerRoom: reliable.maxMessagesPerRoom ?? defaultReliableMaxMessages,
         identity: reliable.identity ?? null,
-        storage: reliable.storage ?? 'memory'
+        storage: reliable.storage ?? defaultReliableStorage
     };
 }
 

@@ -84,7 +84,7 @@ describe('room history replaced while a handler runs', function () {
     for (const outcome of ['resolves', 'rejects']) {
         it(`delivers the whole new history when the old handler ${outcome}`, testTimeout, async (t) => {
             const test = await fixture(t);
-            const first = await test.start({ reliable: { enabled: true } });
+            const first = await test.start({ reliable: { enabled: true, storage: 'memory' } });
             const client = test.client(first.port);
             const gate = defer();
             const blocked = defer();
@@ -105,7 +105,7 @@ describe('room history replaced while a handler runs', function () {
             await blocked.promise;
             await first.close();
 
-            const second = await test.start({ port: first.port, reliable: { enabled: true } });
+            const second = await test.start({ port: first.port, reliable: { enabled: true, storage: 'memory' } });
             await waitFor(() => resyncs.length === 1);
             for (const data of ['new1', 'new2', 'new3']) await second.sx.to('room').send('feed', data);
             await waitFor(() => client.reliableRooms.get('room').buffer.size === 3);

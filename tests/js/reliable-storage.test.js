@@ -30,7 +30,7 @@ describe('SxServer reliable storage', function () {
 
     it('serves reliable room and client state from memory without touching the disk', async function () {
         const dir = await createTempDir();
-        const sxServer = createSxServer(dir, { enabled: true });
+        const sxServer = createSxServer(dir, { enabled: true, storage: 'memory' });
         try {
             const published = await sxServer._sendReliableRoomMessage('memory-room', 'alpha', { n: 1 });
             assert.strictEqual(published.seq, 1);
@@ -63,12 +63,12 @@ describe('SxServer reliable storage', function () {
         const dir = await createTempDir();
         const servers = [];
         try {
-            const first = createSxServer(dir, { enabled: true });
+            const first = createSxServer(dir, { enabled: true, storage: 'memory' });
             servers.push(first);
             assert.strictEqual((await first._sendReliableRoomMessage('session-room', 'alpha', { n: 1 })).seq, 1);
             await disposeServer(first);
 
-            const second = createSxServer(dir, { enabled: true });
+            const second = createSxServer(dir, { enabled: true, storage: 'memory' });
             servers.push(second);
             assert.strictEqual((await second._sendReliableRoomMessage('session-room', 'beta', { n: 2 })).seq, 1);
         } finally {
@@ -102,7 +102,7 @@ describe('SxServer reliable storage', function () {
 
     it('keeps in-memory room and client history independent from the objects it returns', async function () {
         const dir = await createTempDir();
-        const sxServer = createSxServer(dir, { enabled: true });
+        const sxServer = createSxServer(dir, { enabled: true, storage: 'memory' });
         try {
             sxServer.onMessage('echo', async (data) => ({ echoed: data }));
 
@@ -166,7 +166,7 @@ describe('SxServer reliable storage', function () {
 
     it('leaves no sequence gap when a memory payload cannot be snapshotted', async function () {
         const dir = await createTempDir();
-        const sxServer = createSxServer(dir, { enabled: true });
+        const sxServer = createSxServer(dir, { enabled: true, storage: 'memory' });
         try {
             sxServer.onMessage('echo', async (data) => ({ echoed: data }));
 
@@ -212,7 +212,7 @@ describe('SxServer reliable storage', function () {
 
     it('deduplicates retained ACKs after pruning by count and age', async function (t) {
         const dir = await createTempDir();
-        const server = createSxServer(dir, { maxMessagesPerRoom: 2 });
+        const server = createSxServer(dir, { maxMessagesPerRoom: 2, storage: 'memory' });
         t.after(async () => {
             await disposeServer(server);
             await rm(dir, { recursive: true, force: true });
@@ -233,10 +233,14 @@ describe('SxServer reliable storage', function () {
         assert.strictEqual(calls, 3);
     });
 
-    it('defaults to memory storage and rejects an unknown storage mode', function () {
+    it('defaults to disk storage and rejects an unknown storage mode', function () {
         const defaultServer = createSxServer('/tmp', undefined);
-        assert.strictEqual(defaultServer.reliable.storage, 'memory');
+        assert.strictEqual(defaultServer.reliable.storage, 'disk');
         defaultServer.io.close();
+
+        const partialServer = createSxServer('/tmp', { enabled: true });
+        assert.strictEqual(partialServer.reliable.storage, 'disk');
+        partialServer.io.close();
 
         assert.throws(
             () => createSxServer('/tmp', { enabled: true, storage: 'tape' }),

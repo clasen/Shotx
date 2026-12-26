@@ -30,7 +30,7 @@ async function fixture(t) {
     return {
         async start(port = 0) {
             const httpServer = createServer();
-            const sx = new SxServer(httpServer, {}, { path: directory, reliable: { enabled: true } });
+            const sx = new SxServer(httpServer, {}, { path: directory, reliable: { enabled: true, storage: 'memory' } });
             let closed = false;
             const server = {
                 sx,

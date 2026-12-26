@@ -251,12 +251,12 @@ await client.join('user-room');
 
 With only the server enabled, delivery is reliable only from server to client. With only the client enabled, delivery is reliable only from client to server. The server retains messages and cached acknowledgements for 24 hours, up to 10,000 entries per stream, unless `retentionMs` or `maxMessagesPerRoom` overrides those defaults.
 
-Server reliable history uses memory by default (`storage: 'memory'`), avoiding database reads and writes for room messages and cached client responses. Reconnection can replay this history while the same server instance is alive. To retain it across server restarts, select disk storage explicitly:
+The server stores reliable history on disk by default (`storage: 'disk'`), so reconnecting clients can replay it after a server restart. To avoid disk writes for room messages and cached client responses, select memory storage explicitly; its history lasts only while the same server instance is alive:
 
 ```javascript
 const sxServer = new SxServer(server, {}, {
     path: resolve(import.meta.dirname, 'db'),
-    reliable: { enabled: true, storage: 'disk' }
+    reliable: { enabled: true, storage: 'memory' }
 });
 ```
 
@@ -311,7 +311,7 @@ new SxServer(server, opts, { path, auto404, debug, reliable })
 - `path` (required): Absolute directory where Shotx stores its `shotx.jsonl` log. Each server needs its own directory.
 - `auto404` (optional): Automatically respond with 404 to non-Shotx HTTP requests. Defaults to `true`. It stays inactive when the HTTP server has another `request` listener, which must then answer every other request.
 - `debug` (optional): Log level for the server instance. Defaults to `'none'`. See [Logging](#logging).
-- `reliable` (optional): Reliable configuration for messages sent by this server. `enabled` defaults to `false`. `storage` accepts `'memory'` (default) or `'disk'` and applies to room history and cached client responses. `retentionMs` defaults to 24 hours and `maxMessagesPerRoom` defaults to 10,000; both also govern cached responses for reliable clients. Optional `identity(auth, socket)` scopes incoming client sequences by authenticated principal.
+- `reliable` (optional): Reliable configuration for messages sent by this server. `enabled` defaults to `false`. `storage` accepts `'disk'` (default) or `'memory'` and applies to room history and cached client responses. `retentionMs` defaults to 24 hours and `maxMessagesPerRoom` defaults to 10,000; both also govern cached responses for reliable clients. Optional `identity(auth, socket)` scopes incoming client sequences by authenticated principal.
 
 **Methods**
 

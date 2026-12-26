@@ -926,7 +926,7 @@ describe('Reliable delivery', function () {
             retentionMs: 24 * 60 * 60 * 1000,
             maxMessagesPerRoom: 10_000,
             identity: null,
-            storage: 'memory'
+            storage: 'disk'
         });
         assert.throws(
             () => new SxServer(invalidHttpServer, {}, {
